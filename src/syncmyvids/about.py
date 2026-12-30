@@ -80,6 +80,39 @@ SYNC_URL = "https://actioncheese.com/sync.html"
 # --------------------------------------------------------------------------- #
 
 CHANGELOG: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("0.5.1", "2026-12-30", (
+        "Short clips are far less likely to be put somewhere they do not "
+        "belong. A clip of a few seconds whose moment no other camera "
+        "recorded could still find a chance resemblance in one of the others; "
+        "with twenty recordings on the timeline, a 7 second clip did so about "
+        "half the time. It is now closer to one in ten. A few genuine matches "
+        "on very short clips will arrive unsynced instead, where they are "
+        "easy to see and place.",
+        "More clips synced from cameras with poor sound. When one position "
+        "fits at least twice as well as any other, it is now believed even if "
+        "the two recordings do not sound much alike, as long as they share 8 "
+        "seconds. That used to need five minutes. On a real five-camera shoot "
+        "the clips that synced went from 20 of 41 to 35, none of them wrong.",
+        "With three or more cameras, two weak matches can now place a clip "
+        "together. If two cameras that are already in sync put it at the same "
+        "instant, and one of them clearly prefers that position, it is synced, unless "
+        "the cameras' clocks say otherwise.",
+        "Long recordings no longer make the app quit. Several cameras rolling "
+        "for hours could use up all the computer's memory, and it closed "
+        "without a message.",
+        "Unmatched clips from Android phones go where they were shot. Android "
+        "marks a file with the time recording stopped rather than started, so "
+        "they were placed wrong by the length of a clip, sometimes leaving a "
+        "long empty stretch at the start of the timeline.",
+        "Recordings corrected for clock drift now line up exactly. The speed "
+        "was right, but the whole recording could sit a frame or more early "
+        "or late from beginning to end.",
+        "One wrong match can no longer pull correctly matched clips out of "
+        "place with it.",
+        "When clips form several groups, the main one is now the largest "
+        "rather than the earliest, whenever the cameras' clocks can put the "
+        "others in order around it.",
+    )),
     ("0.5.0", "2026-10-28", (
         "ActionCheese - Multicam Remote is on the App Store. The app this one "
         "was built as a companion to is out: up to four iPhones rolling "
