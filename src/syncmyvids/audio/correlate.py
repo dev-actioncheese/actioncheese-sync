@@ -57,6 +57,12 @@ def _parabolic_peak(values: np.ndarray, index: int) -> float:
     if index <= 0 or index >= values.size - 1:
         return float(index)
     left, centre, right = values[index - 1], values[index], values[index + 1]
+    # Only a genuine local maximum has a vertex to find, and then it lies within
+    # half a sample. Peaks are chosen on a length-weighted score, so the raw
+    # coefficients here can still be rising through the chosen index; fitting
+    # that put the answer anywhere, 41 samples off in one worked example.
+    if centre < left or centre < right:
+        return float(index)
     denominator = left - 2.0 * centre + right
     if abs(denominator) < _EPS:
         return float(index)
@@ -149,10 +155,18 @@ def match_envelopes(
     guard = max(1, int(round(guard_seconds * envelope_rate)))
     masked = score.copy()
     masked[max(0, peak_index - guard): peak_index + guard + 1] = -np.inf
-    finite = masked[np.isfinite(masked)]
-    runner_up = float(np.max(finite)) if finite.size else 0.0
+    # Lags with too little overlap were never scored. Their zeros are not
+    # rivals that lost: counting them made two unrelated 6 s clips, with no
+    # room to slide past each other, look like an overwhelming match.
+    masked[overlaps < max(1, min_overlap)] = -np.inf
+    rivals = masked[np.isfinite(masked)]
     peak_score = float(score[peak_index])
-    peak_ratio = peak_score / max(runner_up, 1e-6) if peak_score > 0 else 0.0
+    if peak_score <= 0:
+        peak_ratio = 0.0
+    elif rivals.size < guard:
+        peak_ratio = 1.0  # nothing to beat, so nothing was shown
+    else:
+        peak_ratio = peak_score / max(float(np.max(rivals)), 1e-6)
 
     fractional = _parabolic_peak(coefficients, peak_index)
     offset_frames = fractional + float(lags[0])

@@ -84,6 +84,14 @@ class DriftEstimate:
     measured: bool
     probe_count: int = 0
     fit_rms_seconds: float = 0.0
+    start_shift_seconds: float = 0.0
+    """How far the clip's *start* must move once its speed is corrected.
+
+    The solve lines a drifting clip up somewhere in its middle, which is the
+    best a constant offset can do. Changing the speed pivots it about its
+    start instead, so without this the whole recording ends up out by the
+    drift accumulated over that distance -- constant from end to end, and up
+    to several frames on a long take."""
     reason: Optional[str] = None
 
     @property
@@ -135,10 +143,10 @@ def _probe(
 
 def _fit_line(
     times: np.ndarray, offsets: np.ndarray, weights: np.ndarray
-) -> tuple[float, float, float]:
+) -> tuple[float, float, float, float]:
     """Weighted least-squares line fit.
 
-    Returns ``(slope, residual RMS, standard error of the slope)``.  The
+    Returns ``(slope, intercept, residual RMS, standard error of the slope)``.  The
     standard error is what tells a real drift from a plausible-looking line
     through noisy points: it grows as the probes bunch together, which is
     exactly when a tight-looking fit stops meaning anything.
@@ -153,7 +161,7 @@ def _fit_line(
     degrees = max(1, times.size - 2)
     residual_sigma = float(np.sqrt(np.sum(residuals ** 2) / degrees))
     stderr = residual_sigma / np.sqrt(spread) if spread > 0 else float("inf")
-    return float(solution[0]), rms, stderr
+    return float(solution[0]), float(solution[1]), rms, stderr
 
 
 def estimate_drift(
@@ -293,7 +301,7 @@ def _estimate_one(
             "of separation to resolve drift"
         )
 
-    slope, rms, stderr = _fit_line(times, offsets, weights)
+    slope, intercept, rms, stderr = _fit_line(times, offsets, weights)
     if rms > MAX_FIT_RMS_SECONDS:
         return unmeasured(f"drift fit inconsistent ({rms * 1000:.1f} ms residual)")
     if abs(slope) >= 0.5:
@@ -317,4 +325,5 @@ def _estimate_one(
         measured=True,
         probe_count=len(samples),
         fit_rms_seconds=rms,
+        start_shift_seconds=intercept,
     )

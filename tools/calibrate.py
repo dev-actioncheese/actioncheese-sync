@@ -39,6 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from syncmyvids.audio.correlate import match_envelopes  # noqa: E402
 from syncmyvids.audio.features import FeatureCache  # noqa: E402
 from syncmyvids.engine import SyncOptions  # noqa: E402
+from syncmyvids.sync import graph  # noqa: E402
 
 RATE = 100
 #: Within this of the true offset counts as recovered. Two frames at 25 fps.
@@ -76,6 +77,37 @@ def negatives(envelope, *, window, trials, rng):
                                  envelope_rate=RATE, min_overlap_seconds=3.0)
         if result is not None:
             out.append((result.peak_ratio, result.confidence))
+    return out
+
+
+def strays(envelope, *, clip, trials, rng):
+    """Short clips against a recording that never captured their moment.
+
+    The clip's own stretch is cut out, so anything found is wrong. Unlike
+    :func:`negatives`, which pits long windows against each other, this is
+    the shape real mistakes take: a few seconds of B-roll with no partner.
+    Returns whether the shipping rule would have used each one.
+    """
+    options = SyncOptions()
+    required = max(graph.OVERLAP_FLOOR_SECONDS,
+                   min(options.min_overlap_seconds,
+                       graph.OVERLAP_FRACTION * clip / RATE))
+    out = []
+    for _ in range(trials):
+        if envelope.size < 5 * clip:
+            break
+        at = int(rng.integers(0, envelope.size - clip))
+        before, after = envelope[:max(0, at - RATE)], envelope[at + clip + RATE:]
+        rest = before if before.size > after.size else after
+        piece = envelope[at: at + clip]
+        result = match_envelopes(rest - rest.mean(), piece - piece.mean(),
+                                 envelope_rate=RATE, min_overlap_seconds=required)
+        # The lower, corroborated floor: a stray usually has no better
+        # candidate, so nothing downstream is sure to catch it.
+        out.append(result is not None and graph.is_acceptable(
+            result.confidence, result.peak_ratio, result.overlap_seconds,
+            min_confidence=options.corroboration_floor,
+            min_peak_ratio=options.min_peak_ratio))
     return out
 
 
@@ -140,6 +172,14 @@ def main(argv=None) -> int:
         bad += negatives(envelope, window=window, trials=args.trials * 3, rng=rng)
     print(f"\nWindows sharing no moment: {len(bad)} trials, "
           f"median peak {np.median([b[0] for b in bad]):.3f}")
+
+    print("\nShort clips nobody else recorded, matched to something anyway:")
+    for seconds in (7, 11, 17, 25, 60):
+        hits = [hit for _, envelope in envelopes
+                for hit in strays(envelope, clip=seconds * RATE,
+                                  trials=args.trials, rng=rng)]
+        if hits:
+            print(f"  {seconds:7d}s {len(hits):7d} {np.mean(hits) * 100:10.2f}%")
 
     if not good or not bad:
         return 0

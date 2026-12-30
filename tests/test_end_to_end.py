@@ -215,6 +215,46 @@ class TestDrift:
         assert entry["corrected"]
         assert entry["speed_percent"] == pytest.approx(100.002, abs=0.001)
 
+    def test_correcting_drift_moves_the_start_as_well(self) -> None:
+        # The solve lines a drifting clip up near its middle; a speed change
+        # pivots about its start. Moving only one of the two left a recording
+        # out by a constant amount from end to end.
+        from syncmyvids.sync.drift import _fit_line
+        import numpy as np
+
+        times = np.array([100.0, 700.0, 1300.0, 1900.0])
+        offsets = -1e-4 * (times - 1000.0)
+        slope, intercept, _, _ = _fit_line(times, offsets, np.ones(4))
+        assert slope == pytest.approx(-1e-4)
+        assert intercept == pytest.approx(0.1)
+
+    def test_a_corrected_recorder_starts_where_its_drift_says(
+            self, fixture_timeline: Path, monkeypatch) -> None:
+        from syncmyvids.sync import drift as drift_module
+
+        def starts(shift: float):
+            real = drift_module.estimate_drift
+
+            def fake(*args, **kwargs):
+                found = real(*args, **kwargs)
+                for estimate in found.values():
+                    estimate.start_shift_seconds = shift
+                return found
+
+            with monkeypatch.context() as patch:
+                patch.setattr(drift_module, "estimate_drift", fake)
+                timeline = fcp7.read(fixture_timeline)
+                report = sync_timeline(timeline, SyncOptions())
+            corrected = {d["label"] for d in report.drift if d["corrected"]}
+            assert corrected
+            return {p["label"]: p["start_frames"] for p in report.placements
+                    if p["label"] in corrected}, timeline.sequence.rate
+
+        (still, rate), (moved, _) = starts(0.0), starts(2.0)
+        for label, frame in still.items():
+            assert moved[label] - frame == pytest.approx(
+                rate.seconds_to_frames(2.0), abs=1)
+
     def test_drift_free_camera_is_not_corrected(self, synced) -> None:
         """A clip with no real drift must never acquire a speed change.
 

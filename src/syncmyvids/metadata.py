@@ -26,6 +26,29 @@ log = logging.getLogger(__name__)
 _cache: dict[Path, Optional[float]] = {}
 
 
+def _start_from_format(container: dict) -> Optional[float]:
+    """Recording start from ffprobe's ``format`` block.
+
+    Android's own MP4 writer stamps ``creation_time`` as it closes the file,
+    so there it means when recording *stopped*, and the length has to come off
+    it. The same writer leaves ``com.android.version`` behind, which is how
+    such a file is recognised. Taken at face value, every Android clip looks
+    late by its own length: no single offset fits the phone's clock, and on a
+    shoot with a 2 h 25 min take its unmatched clips went that far astray.
+    """
+    tags = container.get("tags") or {}
+    raw = tags.get("creation_time")
+    if not raw:
+        return None
+    stamp = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=datetime.timezone.utc)
+    value = stamp.timestamp()
+    if "com.android.version" in tags:
+        value -= float(container.get("duration") or 0.0)
+    return value
+
+
 def creation_time(path: Path) -> Optional[float]:
     """When the camera started recording this file, as a Unix timestamp.
 
@@ -40,17 +63,14 @@ def creation_time(path: Path) -> Optional[float]:
         _, ffprobe_bin = ffmpeg.ensure_available()
         result = subprocess.run(
             [ffprobe_bin, "-v", "error", "-print_format", "json",
-             "-show_entries", "format_tags=creation_time", str(path)],
+             "-show_entries",
+             "format=duration:format_tags=creation_time,com.android.version",
+             str(path)],
             capture_output=True, text=True, check=False,
         )
         if result.returncode == 0:
-            tags = json.loads(result.stdout or "{}").get("format", {}).get("tags", {})
-            raw = tags.get("creation_time")
-            if raw:
-                stamp = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
-                if stamp.tzinfo is None:
-                    stamp = stamp.replace(tzinfo=datetime.timezone.utc)
-                value = stamp.timestamp()
+            value = _start_from_format(
+                json.loads(result.stdout or "{}").get("format", {}))
     except Exception as exc:  # noqa: BLE001 - a missing timestamp is not fatal
         log.debug("no creation time for %s: %s", path, exc)
 

@@ -233,3 +233,58 @@ class TestRoomAtTheStart:
         placed = {p.label.split(":", 1)[1]: p.start_frames for p in result.placements}
         # "a" and "ref" were synced to each other and must still be.
         assert placed["a"] == placed["ref"]
+
+
+class TestTheMainGroup:
+    """Two early test clips must not take the title from the real session."""
+
+    def layout(self, tmp_path: Path, stamps):
+        # "a" alone with "c" is early and small; the bigger group is later.
+        path = tmp_path / "groups.xml"
+        path.write_text(ISLAND_TIMELINE, encoding="utf-8")
+        sequence = fcp7.read(path).sequence
+        by = {u.primary_clip.name: u for u in build_sync_units(sequence)}
+        names = ["a", "b", "ref", "c"]
+        features = [UnitFeature(i, by[n], None, 0.0, 10.0)
+                    for i, n in enumerate(names)]
+        extra = UnitFeature(4, by["c"], None, 0.0, 10.0)
+        solution = Solution(
+            components=[Component(nodes=[1, 2, 3], positions={1: 0.0, 2: 0.0, 3: 0.0}),
+                        Component(nodes=[0, 4], positions={0: 0.0, 4: 0.0})],
+            conflicts=[], singletons=[])
+        from syncmyvids.sync.layout import _main_component
+        ordered = [solution.components[1], solution.components[0]]
+        return solution, _main_component(features + [extra], solution, ordered, stamps)
+
+    def test_the_biggest_leads_when_clocks_can_place_the_rest(self, tmp_path: Path) -> None:
+        solution, main = self.layout(tmp_path, {0: 1000.0, 1: 1600.0})
+        assert main is solution.components[0]
+
+    def test_without_clocks_the_earliest_still_leads(self, tmp_path: Path) -> None:
+        # Otherwise the earlier group could only be put after the later one.
+        solution, main = self.layout(tmp_path, {})
+        assert main is solution.components[1]
+
+    def test_a_group_shot_before_the_start_gets_room_made(self, tmp_path: Path) -> None:
+        # The island was shot 600 s before the main group, which sits at zero.
+        _, result = _island(tmp_path, {0: 1600.0, 2: 1600.0, 1: 1000.0, 3: 1000.0})
+        placed = {p.label.split(":", 1)[1]: p.start_frames for p in result.placements}
+        assert placed["b"] == placed["c"] == 0
+        assert placed["a"] - placed["b"] == 600 * 25
+
+
+class TestAndroidTimestamps:
+    """Android stamps a file as it closes it: that is the end, not the start."""
+
+    def start(self, **tags):
+        from syncmyvids.metadata import _start_from_format
+        return _start_from_format({"duration": "124.0", "tags": tags})
+
+    def test_the_length_comes_off_an_android_stamp(self) -> None:
+        raw = "2026-12-12T14:46:45.000000Z"
+        other = self.start(creation_time=raw)
+        android = self.start(**{"creation_time": raw, "com.android.version": "12"})
+        assert other - android == 124.0
+
+    def test_no_stamp_is_still_no_stamp(self) -> None:
+        assert self.start(**{"com.android.version": "12"}) is None

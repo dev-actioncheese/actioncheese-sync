@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -68,13 +68,41 @@ PRIOR_WEIGHT = 5.0
 #: 17 s take can actually satisfy.
 OVERLAP_FRACTION = 0.8
 
-#: Below this, no overlap fraction rescues a pair: a handful of seconds of
-#: envelope produces a confident-looking coefficient from nothing but room
-#: tone, and there is no threshold that separates those from real matches.
+#: Below this, no pair is considered at all.
+#:
+#: Six seconds looks reckless and is not. Cutting short clips out of one
+#: device's recording and matching them against another's, 51 to 57 real
+#: device pairs, a 7 s clip whose moment the other device also recorded is
+#: found in the right place about 72% of the time and almost never accepted in
+#: a wrong one. Raising the floor to 10 s would discard every one of those to
+#: solve a different problem: the clip whose moment nobody else recorded,
+#: which :data:`SHORT_PEAK_RATIO` deals with directly.
 OVERLAP_FLOOR_SECONDS = 6.0
 
-#: A match can be rescued below the confidence floor when its peak is this
-#: much higher than the best competing alignment, over at least
+#: Common material below which a match must win by :data:`SHORT_PEAK_RATIO`.
+SHORT_OVERLAP_SECONDS = 20.0
+
+#: How far a match on a short overlap must beat its best rival.
+#:
+#: A short clip compared with a recording that never captured its moment still
+#: has a best lag, and on a few seconds of envelope the coefficient there says
+#: nothing: wrong matches reach 0.9. The peak ratio does not have that
+#: weakness -- wrong matches score the same at every length, 95% of them below
+#: about 1.25. Chance of accepting something, per recording that does not
+#: contain the clip, and share of correct matches kept (fresh samples, not
+#: the ones the number was chosen on; 4296 absent trials a row):
+#:
+#:     clip     wrong at 1.2 -> 1.4     right at 1.2 -> 1.4
+#:      7 s       3.05% -> 0.37%           49% -> 41%
+#:     11 s       1.86% -> 0.23%           54% -> 49%
+#:     17 s       1.05% -> 0.16%           57% -> 54%
+#:
+#: The per-recording rate is what matters because it compounds: against twenty
+#: recordings, a stray 7 s clip used to match *something* about half the time.
+SHORT_PEAK_RATIO = 1.4
+
+#: A match is believed below the confidence floor when its peak is this much
+#: higher than the best competing alignment, over at least
 #: :data:`RESCUE_OVERLAP_SECONDS` of common material.
 #:
 #: The coefficient says how *alike* two recordings are; the peak ratio says how
@@ -82,19 +110,23 @@ OVERLAP_FLOOR_SECONDS = 6.0
 #: They are different questions, and for a camera with poor on-board audio in a
 #: large room the first answer is low even when the second is overwhelming.
 #:
-#: Measured against a hand-synced four-camera shoot: of the pairs sharing five
-#: minutes or more, every *wrong* one had a peak ratio of at most 1.01 -- no
-#: better than the runner-up -- while every correct one was at least 4.9. The
-#: clip this rescues scored 0.194, far below the 0.45 floor, yet its peak stood
-#: 17 times above the next and placed the clip within one frame of where it was
-#: put by hand. Left out, that camera's only clip sat 11 minutes adrift.
+#: This began at 3.0 over five minutes, set from one four-camera shoot where a
+#: clip scoring 0.194 stood 17 times above its next best lag. Measured since on
+#: real device pairs from several shoots, that threw away most of what the rule
+#: is for: correct matches kept went from 65% to 86% on one-minute clips. Over
+#: 76,249 comparisons between recordings that share no moment, 2.0 over 8 s
+#: accepted one that confidence would have refused.
 #:
-#: The threshold sits in the middle of that gap, with roughly equal margin
-#: either side. This is a *rescue*, not a gate: the peak ratio is near useless
-#: as a requirement on reverberant material, where a 1.4 threshold once
-#: rejected 9 of 13 correct matches.
-RESCUE_PEAK_RATIO = 3.0
-RESCUE_OVERLAP_SECONDS = 300.0
+#: 1.7 keeps more still (61% against 50% of 17 s clips) and looks nearly free,
+#: at 15 in 76,249. It is not: a project compares every clip with every other,
+#: so a rare error arrives often. Tried on a real 41-clip shoot it accepted one
+#: wrong pair, at 1.88, which cost two clips their place.
+#:
+#: This is a *rescue*, not a gate: as a requirement on reverberant material the
+#: peak ratio is poor, where a 1.4 threshold once rejected 9 of 13 correct
+#: matches on long clips.
+RESCUE_PEAK_RATIO = 2.0
+RESCUE_OVERLAP_SECONDS = 8.0
 
 #: Far above anything audio can reach, for ``--trust-synced``: the operator has
 #: said the stated times are authoritative, so they win every disagreement.
@@ -126,11 +158,14 @@ def is_acceptable(confidence: float, peak_ratio: float, overlap_seconds: float,
 
     Either it stands alone (:func:`is_distinctive`), or it clears both floors:
     a correlation strong enough to mean something, and a winning lag that beat
-    the best rival lag by a real margin rather than tying it. A tie carries no
+    the best rival lag by a real margin rather than tying it -- a wider margin
+    when little material is shared, see :data:`SHORT_PEAK_RATIO`. A tie carries no
     information about which of the two lags is right, however high the
     coefficient -- which is how a wedding's dance-floor music, close to
     periodic, put a clip 9313 s from where it belonged at confidence 0.49.
     """
+    if overlap_seconds < SHORT_OVERLAP_SECONDS:
+        min_peak_ratio = max(min_peak_ratio, SHORT_PEAK_RATIO)
     return is_distinctive(peak_ratio, overlap_seconds) or (
         confidence >= min_confidence and peak_ratio >= min_peak_ratio)
 
@@ -148,7 +183,7 @@ class Edge:
     overlap_seconds: float
     refined: bool = False
     distinctive: bool = False
-    """Accepted on the strength of an isolated peak over a long overlap rather
+    """Accepted on the strength of an isolated peak rather
     than on its coefficient. See :data:`RESCUE_PEAK_RATIO`."""
     kind: str = "audio"
     """``"audio"`` for something we measured; ``"prior"`` for a relationship we
@@ -218,6 +253,11 @@ def extract_features(
             )
             if feature.envelope.size == 0:
                 feature.error = "no usable audio"
+            elif feature.duration is None:
+                # The whole file was read, so its length is known now. Left
+                # unset it counts as zero everywhere downstream: no
+                # refinement, no collision check, no drift.
+                feature.duration = feature.envelope.size / ENVELOPE_RATE
         except Exception as exc:  # noqa: BLE001 - one bad file must not abort the run
             feature.error = f"{type(exc).__name__}: {exc}"
 
@@ -276,6 +316,16 @@ def _refine(
         # close enough for PHAT to be meaningful; keep the coarse answer.
         return delta, False
     return delta + residual, True
+
+
+def refine_edge(cache: FeatureCache, features: list[UnitFeature], edge: Edge,
+                *, within: float) -> Edge:
+    """``edge`` at sample accuracy, unless that would move it past ``within``."""
+    delta, refined = _refine(cache, features[edge.a], features[edge.b],
+                             edge.delta_seconds)
+    if not refined or abs(delta - edge.delta_seconds) > within:
+        return edge
+    return replace(edge, delta_seconds=delta, refined=True)
 
 
 def match_pairs(

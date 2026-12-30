@@ -15,6 +15,7 @@ from . import compare
 from .engine import SyncOptions, load_inputs, sync_timeline
 from .errors import SyncMyVidsError
 from .formats import fcp7
+from .sync.graph import SHORT_OVERLAP_SECONDS, SHORT_PEAK_RATIO
 from .timebase import Rate, format_timecode
 
 
@@ -48,7 +49,9 @@ def _build_parser() -> argparse.ArgumentParser:
                       help="minimum correlation to accept a match (default: %(default)s)")
     sync.add_argument("--min-peak-ratio", type=float,
                       default=SyncOptions().min_peak_ratio,
-                      help="minimum peak-to-runner-up ratio (default: %(default)s)")
+                      help="minimum peak-to-runner-up ratio (default: %(default)s; "
+                           f"matches sharing under {SHORT_OVERLAP_SECONDS:.0f}s always "
+                           f"need at least {SHORT_PEAK_RATIO})")
     sync.add_argument("--min-overlap", type=float, default=20.0, metavar="SECONDS",
                       help="minimum overlap to consider a match (default: %(default)s)")
     sync.add_argument("--unsynced-gap", type=float, default=1.0, metavar="SECONDS",

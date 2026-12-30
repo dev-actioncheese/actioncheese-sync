@@ -192,6 +192,36 @@ def _apply_drift(
     placement.speed_percent = estimate.speed_percent
 
 
+def _main_component(features: list[UnitFeature], solution: Solution,
+                    ordered: list, stamps: dict[int, float]):
+    """The group everything else is arranged around.
+
+    By default the earliest, because with nothing but shooting order to go on
+    the rest can only be put after it. But the main group is also the one
+    called "synced", the one drift is corrected on, and the one device clocks
+    are learned from, so it should be the biggest when that is possible. On a
+    real shoot two test clips rolled twenty minutes early otherwise took the
+    title from the eight clips of the actual session.
+
+    It is possible when clocks can still put the earlier groups in front: each
+    must share a timestamped device with the biggest. ``solution.components``
+    is sorted by size, and the drift baseline is taken from its first too.
+    """
+    if not ordered:
+        return None
+    earliest, biggest = ordered[0], solution.components[0]
+    if biggest.size <= earliest.size:
+        return earliest
+
+    def clocks(component) -> set:
+        return {_track_key(features[n].unit.primary_clip)
+                for n in component.nodes if n in stamps}
+
+    known = clocks(biggest)
+    before = ordered[:next(i for i, c in enumerate(ordered) if c is biggest)]
+    return biggest if all(clocks(c) & known for c in before) else earliest
+
+
 def apply_layout(
     sequence: Sequence,
     features: list[UnitFeature],
@@ -238,10 +268,20 @@ def apply_layout(
         solution.components,
         key=lambda c: (min(original_start[n] for n in c.nodes), min(c.nodes)),
     )
-    main = ordered[0] if ordered else None
-    extra = ordered[1:]
+    main = _main_component(features, solution, ordered, stamps or {})
+    extra = [c for c in ordered if c is not main]
 
     absolute: dict[int, float] = {}
+
+    def corrects_drift(node: int) -> bool:
+        estimate = drift_estimates.get(node)
+        return (
+            correct_drift
+            and estimate is not None
+            and estimate.measured
+            and features[node].unit.is_audio_only  # never retime picture
+            and abs(estimate.drift_ppm) >= drift_threshold_ppm
+        )
 
     # ---------------------------------------------------------------- main block
     if main is not None:
@@ -255,6 +295,8 @@ def apply_layout(
         shift = rate.frames_to_seconds(features[anchor].unit.start) - main.positions[anchor]
         for node in main.nodes:
             absolute[node] = main.positions[node] + shift
+            if corrects_drift(node):
+                absolute[node] += drift_estimates[node].start_shift_seconds
 
         # Timelines cannot start before zero; slide the whole block if needed.
         lowest = min(absolute.values())
@@ -284,13 +326,7 @@ def apply_layout(
         placement = place(node, absolute[node], "synced")
         estimate = drift_estimates.get(node)
         unit = features[node].unit
-        if (
-            correct_drift
-            and estimate is not None
-            and estimate.measured
-            and unit.is_audio_only  # never retime picture
-            and abs(estimate.drift_ppm) >= drift_threshold_ppm
-        ):
+        if corrects_drift(node):
             _apply_drift(unit, estimate, placement)
         elif estimate is not None and estimate.measured:
             placement.drift_ppm = estimate.drift_ppm
@@ -449,7 +485,24 @@ def apply_layout(
     # through their own device's synced clip and, finding it occupied, spill
     # onto a second pair of tracks -- which is what makes an export sprout
     # extra audio tracks.
+    def implied_block_start(component) -> Optional[float]:
+        """Where its devices' clocks put a group; may be before zero."""
+        base = min(component.positions[n] for n in component.nodes)
+        candidates = sorted(
+            stamps[node] + clock_offset[key] - (component.positions[node] - base)
+            for node in component.nodes
+            for key in (_track_key(features[node].unit.primary_clip),)
+            if node in stamps and key in clock_offset
+        )
+        return candidates[len(candidates) // 2] if candidates else None
+
     headroom = 0.0
+    for component in blocks:
+        # A group shot before the main one needs room made in front of it;
+        # clamped to zero it would land wherever zero happens to be.
+        implied = implied_block_start(component)
+        if implied is not None:
+            headroom = max(headroom, -implied)
     for node in orphan_nodes:
         unit = features[node].unit
         tracks_used = unit.source_tracks
@@ -557,21 +610,11 @@ def apply_layout(
         cannot record two things at once, so such a reading is wrong and
         appending is the honest fallback.
         """
-        base = min(component.positions[n] for n in component.nodes)
-        candidates: list[float] = []
-        for node in component.nodes:
-            stamp = stamps.get(node)
-            if stamp is None:
-                continue
-            offset = clock_offset.get(_track_key(features[node].unit.primary_clip))
-            if offset is None:
-                continue
-            candidates.append(stamp + offset - (component.positions[node] - base))
-        if not candidates:
+        implied = implied_block_start(component)
+        if implied is None:
             return None
-
-        candidates.sort()
-        start = max(0.0, candidates[len(candidates) // 2])
+        base = min(component.positions[n] for n in component.nodes)
+        start = max(0.0, implied)
 
         for node in component.nodes:
             unit = features[node].unit

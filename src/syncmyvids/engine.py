@@ -513,16 +513,6 @@ def sync_timeline(
             if options.trust_synced:
                 solve.snap_rigid(solution, stated_groups)
 
-    # Say what actually became of every pair we scored.
-    #
-    # The matching pass runs at a lowered floor so corroboration has something
-    # to work with, so its own "accepted" means only "passed that floor" --
-    # a third of those pairs never reach the solver. A report that calls them
-    # accepted invites exactly the wrong conclusion: that the matcher took a
-    # match it in fact threw away. The only decision worth learning from is
-    # the one that shaped the timeline.
-    _label_attempts(attempts, strong, extra)
-
     stamps: dict[int, float] = {}
     if options.use_clock:
         for index, unit in enumerate(units):
@@ -536,13 +526,65 @@ def sync_timeline(
                 stamps[index] = stamp + unit.primary_clip.rate.frames_to_seconds(
                     unit.primary_clip.in_point)
 
+    if options.corroborate and solution.components:
+        # Every scored pair is offered; only clips still unplaced are looked at.
+        scored = [graph.Edge(
+            a=t["a_index"], b=t["b_index"], delta_seconds=t["delta_seconds"],
+            confidence=t["confidence"], peak_ratio=t["peak_ratio"],
+            overlap_seconds=t["overlap_seconds"],
+        ) for t in attempts]
+        agreed, decisions = corroborate_module.agree(
+            features, solution, scored, stamps=stamps)
+        corroborated += decisions
+        if agreed:
+            log.info("%d clip(s) placed because separate cameras agreed",
+                     sum(d["accepted"] for d in decisions))
+            if options.refine:
+                agreed = [graph.refine_edge(cache, features, e,
+                                            within=corroborate_module.AGREEMENT_SECONDS)
+                          for e in agreed]
+            extra = extra + agreed
+            solution = solve.solve(len(units), strong + extra + stated)
+            if options.trust_synced:
+                solve.snap_rigid(solution, stated_groups)
+
+    # Say what actually became of every pair we scored.
+    #
+    # The matching pass runs at a lowered floor so corroboration has something
+    # to work with, so its own "accepted" means only "passed that floor" --
+    # a third of those pairs never reach the solver. A report that calls them
+    # accepted invites exactly the wrong conclusion: that the matcher took a
+    # match it in fact threw away. The only decision worth learning from is
+    # the one that shaped the timeline.
+    _label_attempts(attempts, strong, extra)
+
     # A device cannot record two things at once, so drop any solved position
     # that contradicts its own device's shooting order.  Runs after
     # corroboration so it judges the final set of matches.
     shot_order = {index: unit.start for index, unit in enumerate(units)}
-    solution, order_conflicts = consistency_module.enforce_device_order(
-        features, solution, edges, shot_order, stamps=stamps,
-    )
+    # Only matches that shaped the solution count as evidence for a position.
+    used = strong + extra + stated
+    order_conflicts: list[dict] = []
+    demoted: set[int] = set()
+    while True:
+        checked, found = consistency_module.enforce_device_order(
+            features, solution, used, shot_order, stamps=stamps,
+        )
+        if not found:
+            break
+        order_conflicts += found
+        # Solve again without the clips that were wrong. Merely removing them
+        # leaves their pull in everyone else's position, and leaves a clip
+        # that was attached only through one of them wherever it was dragged.
+        demoted |= ({n for c in solution.components for n in c.nodes}
+                    - {n for c in checked.components for n in c.nodes})
+        used = [e for e in used if e.a not in demoted and e.b not in demoted]
+        solution = solve.solve(len(units), used)
+        if options.trust_synced:
+            solve.snap_rigid(solution, stated_groups)
+    for attempt in attempts:
+        if attempt["accepted"] and {attempt["a_index"], attempt["b_index"]} & demoted:
+            attempt["stage"], attempt["accepted"] = "overruled", False
     for entry in order_conflicts:
         warnings.append(
             f"{entry['clip']}: {entry['reason']} (conflicts with {entry['conflicts_with']})"

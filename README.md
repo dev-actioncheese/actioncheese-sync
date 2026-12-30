@@ -160,7 +160,7 @@ actioncheese-sync sync timeline.xml --dry-run
 | `--close-gaps` | off | Remove every stretch where nothing plays on any track |
 | `--reference` | auto | Track to hold still, e.g. `V1`, `A3`. Defaults to the track with the most matched material |
 | `--min-confidence` | `0.45` | Minimum correlation to accept a match |
-| `--min-peak-ratio` | `1.0` | Peak-to-runner-up ratio floor (off by default; see below) |
+| `--min-peak-ratio` | `1.2` | How far the best alignment must beat the runner-up. Matches sharing under 20 s always need at least 1.4 |
 | `--unsynced-gap` | `1.0` | Seconds of gap before the unsynced block |
 | `--islands` | `append` | `append` keeps internally-synced groups together after the main block; `unsynced` treats them as orphans |
 | `--no-drift` | off | Detect drift but never write speed corrections |
@@ -186,7 +186,12 @@ actioncheese-sync sync timeline.xml --dry-run
    score (`coefficient × √overlap`), because a brief overlap can correlate *perfectly* by
    coincidence — one clip's tail against another's head — and would otherwise outrank the
    long, slightly noisier, obviously correct alignment. A match is accepted on both its
-   correlation coefficient and its peak-to-runner-up ratio.
+   correlation coefficient and its peak-to-runner-up ratio, with a wider margin asked of
+   matches sharing under 20 s. An alignment at least twice as good as any other over 8 s
+   or more is accepted whatever its coefficient, which is what places a camera with poor
+   sound. A clip that still matched nothing is placed when two synced cameras put it at
+   the same instant and one of them clearly prefers that position,
+   unless the devices' clocks contradict it.
 4. **Refine** accepted pairs with GCC-PHAT on raw audio, taking the offset from 10 ms
    resolution down to well under a sample.
 5. **Reject impossible pairs.** Two clips on the same track are the same physical

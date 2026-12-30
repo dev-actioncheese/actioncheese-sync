@@ -12,6 +12,7 @@ from syncmyvids.audio.correlate import (
     normalised_cross_correlation,
 )
 from syncmyvids.audio.features import ENVELOPE_RATE, onset_envelope
+from syncmyvids.timebase import Rate
 
 SAMPLE_RATE = 8000
 
@@ -223,6 +224,80 @@ class TestCorroboration:
         assert accepted == []
 
 
+class TestTwoCamerasAgreeing:
+    """Weak matches that cannot place a clip alone can do it together."""
+
+    def _agree(self, *matches, tracks=(1, 2, 3, 4), durations=(100.0,) * 4,
+               stamps=None):
+        """Clips 0 and 1 are solved at 0 and 5 s; clip 2 is not; clip 3 is at 300."""
+        from syncmyvids.model import Clip, SyncUnit
+        from syncmyvids.sync.corroborate import agree
+        from syncmyvids.sync.graph import Edge, UnitFeature
+        from syncmyvids.sync.solve import Component, Solution
+
+        features = []
+        for index, track in enumerate(tracks):
+            clip = Clip(clip_id=str(index), name=str(index), media_type="video",
+                        track_index=track, start=0, end=100, in_point=0,
+                        out_point=100, rate=Rate(25, False), file=None)
+            features.append(UnitFeature(
+                index=index, unit=SyncUnit(key=str(index), clips=[clip]),
+                path=None, source_offset=0.0, duration=durations[index]))
+        solution = Solution(
+            components=[Component(nodes=[0, 1, 3],
+                                  positions={0: 0.0, 1: 5.0, 3: 300.0})],
+            conflicts=[], singletons=[2])
+        return agree(features, solution, [
+            Edge(a=anchor, b=2, delta_seconds=delta, confidence=confidence,
+                 peak_ratio=ratio, overlap_seconds=30.0)
+            for anchor, delta, confidence, ratio in matches], stamps=stamps)
+
+    def test_two_cameras_naming_one_instant_place_the_clip(self) -> None:
+        # The iPhone of a real five-camera take: 0.13 at 1.9 and 0.14 at 1.4.
+        accepted, decisions = self._agree((0, 20.0, 0.13, 1.9), (1, 15.01, 0.14, 1.4))
+        assert len(accepted) == 2
+        assert decisions[0]["accepted"] and " and " in decisions[0]["via"]
+
+    def test_one_camera_alone_is_not_enough(self) -> None:
+        assert self._agree((0, 20.0, 0.13, 1.9)) == ([], [])
+
+    def test_naming_different_instants_is_not_agreement(self) -> None:
+        assert self._agree((0, 20.0, 0.13, 1.9), (1, 15.2, 0.14, 1.9)) == ([], [])
+
+    def test_neither_camera_sure_is_not_enough(self) -> None:
+        # Cameras at one event are fooled together one time in ten.
+        assert self._agree((0, 20.0, 0.13, 1.4), (1, 15.0, 0.14, 1.4)) == ([], [])
+
+    def test_two_clips_of_one_camera_are_one_witness(self) -> None:
+        assert self._agree((0, 20.0, 0.13, 1.9), (1, 15.0, 0.14, 1.9),
+                           tracks=(1, 1, 3, 4)) == ([], [])
+
+    def test_the_camera_must_have_been_free(self) -> None:
+        # Clip 3 is from the same camera and already recording at 300 s.
+        accepted, decisions = self._agree(
+            (0, 310.0, 0.13, 1.9), (1, 305.0, 0.14, 1.9), tracks=(1, 2, 3, 3))
+        assert accepted == []
+        assert "would overlap" in decisions[0]["rejected_because"]
+
+    def test_two_rival_agreements_place_nothing(self) -> None:
+        assert self._agree(
+            (0, 20.0, 0.13, 1.9), (1, 15.0, 0.14, 1.9),
+            (0, 60.0, 0.13, 1.9), (1, 55.0, 0.14, 1.9)) == ([], [])
+
+    def test_clocks_choose_between_rival_agreements(self) -> None:
+        # A real shoot: a phone's clip agreed with its own take and, a little
+        # more loudly, with one shot two minutes earlier. Clip 3, from the same
+        # phone, shows how its clock relates to the other two cameras'.
+        rivals = ((0, 20.0, 0.13, 1.9), (1, 15.0, 0.14, 1.9),
+                  (0, 150.0, 0.23, 1.9), (1, 145.0, 0.17, 1.4))
+        tracks = (1, 2, 3, 3)
+        stamps = {0: 1000.0, 1: 1005.0, 2: 1021.0, 3: 1300.0}
+        accepted, _ = self._agree(*rivals, tracks=tracks, stamps=stamps)
+        assert [e.delta_seconds for e in accepted] == [20.0, 15.0]
+        # And the wrong one is refused even when it is the only one.
+        assert self._agree(*rivals[2:], tracks=tracks, stamps=stamps) == ([], [])
+
+
 class TestNormalisation:
     def test_short_overlap_is_suppressed(self) -> None:
         """A two-sample overlap can correlate perfectly and mean nothing."""
@@ -290,8 +365,11 @@ class TestRescuingADistinctiveMatch:
     def test_a_short_overlap_cannot_be_rescued(self) -> None:
         from syncmyvids.sync.graph import is_distinctive
 
-        # A towering ratio over a few seconds is what coincidence looks like.
-        assert not is_distinctive(20.0, 30.0)
+        # A few seconds must also clear the confidence floor. This line used to
+        # sit at five minutes; see RESCUE_PEAK_RATIO for what measuring it on
+        # real device pairs showed.
+        assert not is_distinctive(20.0, 7.0)
+        assert is_distinctive(20.0, 30.0)
 
     def test_the_threshold_sits_between_the_measured_groups(self) -> None:
         from syncmyvids.sync.graph import RESCUE_PEAK_RATIO
@@ -307,3 +385,56 @@ class TestRescuingADistinctiveMatch:
         # Rescued, not promoted: it carries the weight its coefficient earns.
         assert edge.weight < Edge(a=0, b=1, delta_seconds=1.0, confidence=0.9,
                                   peak_ratio=17.0, overlap_seconds=2500.0).weight
+
+
+class TestLongRecordings:
+    def test_working_in_pieces_changes_nothing(self, monkeypatch) -> None:
+        # Pieces keep memory flat on hours of audio. Cached envelopes made
+        # before the change stay valid only if the result is the same.
+        from syncmyvids.audio import features
+
+        rng = np.random.default_rng(3)
+        samples = (rng.normal(size=8000 * 30) * np.repeat(rng.random(600), 400)
+                   ).astype(np.float32)
+        monkeypatch.setattr(features, "_CHUNK_FRAMES", 10**9)
+        whole = features.onset_envelope(samples, 8000)
+        monkeypatch.setattr(features, "_CHUNK_FRAMES", 257)
+        np.testing.assert_allclose(features.onset_envelope(samples, 8000), whole,
+                                   atol=1e-6)
+
+
+class TestPeakArithmetic:
+    def test_the_sub_sample_peak_never_leaves_its_sample(self) -> None:
+        from syncmyvids.audio.correlate import _parabolic_peak
+
+        # Still rising through the chosen index: there is no vertex here, and
+        # fitting one used to answer 42.5.
+        assert _parabolic_peak(np.array([0.49958, 0.50000, 0.50041]), 1) == 1.0
+        assert _parabolic_peak(np.array([0.2, 0.5, 0.4]), 1) == pytest.approx(1.25)
+
+    def test_no_rival_tested_is_not_an_overwhelming_win(self) -> None:
+        # Two unrelated clips barely longer than the overlap they owe can only
+        # slide a few tenths of a second, all of it inside the guard band.
+        rng = np.random.default_rng(0)
+        for _ in range(40):
+            a, b = ((rng.random(640) < 0.05) * rng.random(640) for _ in range(2))
+            result = match_envelopes(a - a.mean(), b - b.mean(),
+                                     envelope_rate=100, min_overlap_seconds=6.0)
+            assert result is None or result.peak_ratio < 100
+
+
+class TestOneWrongMatchInALoop:
+    def test_the_two_stronger_matches_win(self) -> None:
+        # Least squares alone shares the error round the loop and answers
+        # 40.6 and 81.2.
+        from syncmyvids.sync.graph import Edge
+        from syncmyvids.sync.solve import solve
+
+        def edge(a, b, delta, confidence=0.5):
+            return Edge(a=a, b=b, delta_seconds=delta, confidence=confidence,
+                        peak_ratio=2.0, overlap_seconds=100.0)
+
+        placed = solve(3, [edge(0, 1, 10.0), edge(1, 2, 10.0),
+                           edge(0, 2, 120.0, 0.45)]).components[0].positions
+        assert placed[1] - placed[0] == pytest.approx(10.0, abs=0.01)
+        assert placed[2] - placed[0] == pytest.approx(20.0, abs=0.01)

@@ -99,7 +99,7 @@ def _least_squares(
     edges: list[Edge],
     seed: dict[int, float],
     *,
-    irls_passes: int = 1,
+    irls_passes: int = 3,
 ) -> tuple[dict[int, float], list[Edge]]:
     """Reconcile all edges at once; returns positions and the outlier edges."""
     if len(nodes) < 2 or not edges:
@@ -108,7 +108,7 @@ def _least_squares(
     index = {node: i for i, node in enumerate(nodes)}
     n = len(nodes)
 
-    weights = np.array([max(edge.weight, 1e-6) for edge in edges], dtype=np.float64)
+    base = np.array([max(edge.weight, 1e-6) for edge in edges], dtype=np.float64)
     targets = np.array([edge.delta_seconds for edge in edges], dtype=np.float64)
     # Stated relationships are constraints, not measurements: the robustifying
     # pass below must not decide one of them is an outlier because the audio
@@ -117,6 +117,27 @@ def _least_squares(
 
     outliers: list[Edge] = []
     positions = seed
+
+    def disagreement(at: dict[int, float]) -> np.ndarray:
+        return np.array([at[e.b] - at[e.a] - e.delta_seconds for e in edges],
+                        dtype=np.float64)
+
+    def robust(residuals: np.ndarray) -> np.ndarray:
+        """Down-weight edges that disagree with the consensus.
+
+        A median-absolute-deviation scale, so a few bad matches cannot define
+        it. Always from the original weights: compounding pass on pass would
+        punish an edge for the same disagreement again and again.
+        """
+        scale = max(float(np.median(np.abs(residuals))) * 1.4826, 0.005)
+        return np.where(is_rigid, base, base / (1.0 + (residuals / (3.0 * scale)) ** 2))
+
+    # Judge every edge against the strongest-evidence tree before solving at
+    # all. Plain least squares cannot find one wrong match in a loop: it
+    # spreads the error over every edge in it, so all look equally guilty and
+    # no reweighting recovers. Three clips with one match 100 s out used to
+    # come back 33 and 67 s wrong.
+    weights = robust(disagreement(seed))
 
     for _ in range(irls_passes + 1):
         matrix = np.zeros((len(edges) + 1, n), dtype=np.float64)
@@ -136,10 +157,7 @@ def _least_squares(
         solution, *_ = np.linalg.lstsq(matrix, rhs, rcond=None)
         positions = {node: float(solution[index[node]]) for node in nodes}
 
-        residuals = np.array(
-            [positions[e.b] - positions[e.a] - e.delta_seconds for e in edges],
-            dtype=np.float64,
-        )
+        residuals = disagreement(positions)
         # A stated relationship that the audio moved is not a conflict to
         # report -- it is the system working. Only measured matches that
         # disagree with the consensus are worth an operator's attention.
@@ -148,13 +166,7 @@ def _least_squares(
             if abs(r) > CONFLICT_THRESHOLD_SECONDS and not e.stated
         ]
 
-        # Robustify: down-weight edges that disagree with the consensus, using a
-        # median-absolute-deviation scale so a few bad matches cannot define it.
-        absolute = np.abs(residuals)
-        median = float(np.median(absolute)) if absolute.size else 0.0
-        scale = max(median * 1.4826, 0.005)
-        reweighted = weights / (1.0 + (residuals / (3.0 * scale)) ** 2)
-        weights = np.where(is_rigid, weights, reweighted)
+        weights = robust(residuals)
 
     return positions, outliers
 

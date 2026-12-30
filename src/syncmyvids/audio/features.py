@@ -33,6 +33,14 @@ _FMIN = 50.0
 _FMAX = 3800.0
 _EPS = 1e-9
 
+#: Spectrogram frames computed at once: 40 s of audio, a few tens of MB.
+#:
+#: The whole recording used to be transformed in one array, which costs about
+#: 3 GB per hour of audio at its peak. Four cameras rolling for two and a half
+#: hours, decoded side by side, exhausted an 18 GB machine and the system
+#: killed the app without a word.
+_CHUNK_FRAMES = 4096
+
 
 def _frame(samples: np.ndarray, frame_length: int, hop: int) -> np.ndarray:
     """Slice a signal into overlapping frames (n_frames, frame_length)."""
@@ -88,9 +96,12 @@ def onset_envelope(
 
     frames = _frame(samples, _N_FFT, hop)
     window = np.hanning(_N_FFT).astype(np.float32)
-    spectrum = np.abs(np.fft.rfft(frames * window, axis=1)).astype(np.float32)
-
-    bands = _band_matrix(sample_rate, _N_FFT, _N_BANDS) @ spectrum.T  # (n_bands, n_frames)
+    matrix = _band_matrix(sample_rate, _N_FFT, _N_BANDS)
+    bands = np.empty((_N_BANDS, frames.shape[0]), dtype=np.float32)
+    for at in range(0, frames.shape[0], _CHUNK_FRAMES):
+        piece = frames[at: at + _CHUNK_FRAMES] * window
+        spectrum = np.abs(np.fft.rfft(piece, axis=1)).astype(np.float32)
+        bands[:, at: at + _CHUNK_FRAMES] = matrix @ spectrum.T
     log_bands = np.log1p(bands * 1000.0)
 
     # Per-band standardisation is the step that makes a camera mic comparable

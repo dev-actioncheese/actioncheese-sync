@@ -121,3 +121,31 @@ class TestItReportsAgainstWhatWeShip:
             self, tmp_path: Path, capsys) -> None:
         assert calibrate.main([str(tmp_path)]) == 1
         assert "Nothing long enough" in capsys.readouterr().out
+
+
+class TestStrays:
+    """A short clip whose moment was cut out of what it is compared with."""
+
+    def test_a_clip_with_no_partner_is_mostly_refused(self) -> None:
+        rng = np.random.default_rng(5)
+        hits = calibrate.strays(noise(900, seed=5), clip=7 * calibrate.RATE,
+                                trials=60, rng=rng)
+        assert len(hits) == 60
+        assert np.mean(hits) < 0.1
+
+    def test_the_moment_really_is_removed(self, monkeypatch) -> None:
+        # If any of the clip's own stretch were left in, a correct match would
+        # be counted as a mistake and the figure would mean nothing.
+        clip = 10 * calibrate.RATE
+        envelope = np.arange(900 * calibrate.RATE, dtype=float)
+        seen = []
+
+        def spy(rest, piece, **_):
+            seen.append((rest.size, piece.size))
+            return None
+
+        monkeypatch.setattr(calibrate, "match_envelopes", spy)
+        calibrate.strays(envelope, clip=clip, trials=20,
+                         rng=np.random.default_rng(6))
+        assert seen and all(rest <= envelope.size - clip - calibrate.RATE
+                            for rest, _ in seen)

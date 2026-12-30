@@ -211,7 +211,8 @@ class TestBelievingAnAlignment:
         assert self.accept(0.60, 1.22)
 
     def test_confidence_still_has_to_be_met(self) -> None:
-        assert not self.accept(0.10, 3.0, overlap=10.0)
+        assert not self.accept(0.10, 1.5, overlap=100.0)
+        assert not self.accept(0.10, 3.0, overlap=7.0), "too little to stand alone"
 
     def test_an_isolated_peak_over_a_long_overlap_still_rescues(self) -> None:
         # The existing rescue must survive: it is what saves a camera whose
@@ -219,3 +220,25 @@ class TestBelievingAnAlignment:
         from syncmyvids.sync.graph import RESCUE_OVERLAP_SECONDS, RESCUE_PEAK_RATIO
 
         assert self.accept(0.19, RESCUE_PEAK_RATIO, RESCUE_OVERLAP_SECONDS)
+
+    def test_a_short_match_must_win_by_more(self) -> None:
+        # On a few seconds of envelope a wrong match can score 0.9, so the
+        # coefficient cannot be what admits it.
+        assert not self.accept(0.90, 1.30, overlap=7.0)
+        assert self.accept(0.50, 1.45, overlap=7.0)
+
+    def test_the_stricter_rule_stops_where_enough_is_shared(self) -> None:
+        from syncmyvids.sync.graph import SHORT_OVERLAP_SECONDS
+
+        assert not self.accept(0.50, 1.30, overlap=SHORT_OVERLAP_SECONDS - 0.01)
+        assert self.accept(0.50, 1.30, overlap=SHORT_OVERLAP_SECONDS)
+
+    def test_a_stricter_setting_still_applies_to_short_matches(self) -> None:
+        from syncmyvids.sync.graph import is_acceptable
+
+        assert not is_acceptable(0.9, 1.6, 7.0, min_confidence=0.45,
+                                 min_peak_ratio=1.8)
+
+    def test_a_clear_winner_no_longer_needs_five_minutes(self) -> None:
+        assert self.accept(0.15, 2.1, overlap=30.0)
+        assert not self.accept(0.15, 1.88, overlap=20.6), "a real wrong pair"
